@@ -1,398 +1,561 @@
 #!/usr/bin/env python3
 """
-Claude-Pacman: A detailed terminal-based Pac-Man clone.
-Main character: Claude Code icon (🅒 spiral / C animation).
-Dots: Tokens (◆ ◆ ◇). Ghosts with distinct AI behaviors.
-Power tokens activate "Power Mode" letting you eat ghosts.
-Features: title screen, high score, lives, levels, ghost house, tunnel wrap,
-frightened/eyes states, animated Claude mouth, colored walls/ghosts/tokens.
+Claude-Pacman — detailed terminal-to-graphical Pac-Man clone.
+Main character: Claude Code icon (spiral drawn procedurally).
+Dots: Tokens (◆). Power tokens: ◇. Ghosts with distinct AI.
+Features: title screen, high scores, stats, particles, procedural sounds,
+difficulty levels, settings, animated Claude mouth, big maze.
 """
 
-import curses
-import random
-import time
-import os
-import sys
 import json
+import math
+import os
+import random
+import sys
 from dataclasses import dataclass, field
-from typing import List, Tuple, Optional
-from enum import Enum, auto
+from typing import List, Optional, Tuple
 
+import numpy as np
+import pygame
 
 # ---------------------------------------------------------------------------
-# Constants / configuration
+# Constants
 # ---------------------------------------------------------------------------
 
-GAME_TITLE = "CLAUDE-PACMAN"
-VERSION = "1.0.0"
+TITLE = "CLAUDE-PACMAN"
+VERSION = "1.1.0"
 
-# Target FPS
-FPS = 15
-FRAME_TIME = 1.0 / FPS
+TILE = 24
+MAZE_W = 28
+MAZE_H = 31
+WIDTH = MAZE_W * TILE
+HEIGHT = MAZE_H * TILE + 60  # extra space for UI
+FPS = 60
 
-# High score file (next to the script)
-HIGHSCORE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "highscore.json")
+# Colors (RGB)
+C_BLACK = (0, 0, 0)
+C_BLUE = (33, 150, 243)
+C_DARK_BLUE = (13, 71, 161)
+C_WHITE = (255, 255, 255)
+C_YELLOW = (255, 235, 59)
+C_RED = (244, 67, 54)
+C_MAGENTA = (233, 30, 99)
+C_CYAN = (3, 169, 244)
+C_YELLOW_PALE = (255, 255, 153)
+C_GREEN = (76, 175, 80)
+C_ORANGE = (255, 152, 0)
+C_GRAY = (158, 158, 158)
+C_PINK = (255, 105, 180)
+C_CLAUDE_SPIRAL = (0, 188, 212)  # Claude teal
+C_CLAUDE_BODY = (240, 240, 240)
 
-# Maze tile characters
-WALL = "█"
-TOKEN = "◆"
-POWER_TOKEN = "◇"
+# Maze tiles
+WALL = "#"
+DOT = "•"
+POWER = "o"
 EMPTY = " "
-GHOST_HOUSE_DOOR = "─"
+GHOST_HOUSE = "="
+GHOST_DOOR = "-"
+CLAUDE_START = "P"
 
-# Direction vectors: (dy, dx)
-UP = (-1, 0)
-DOWN = (1, 0)
-LEFT = (0, -1)
-RIGHT = (0, 1)
-NONE = (0, 0)
+# Big detailed maze (28 wide x 31 tall)
+MAZE_RAW = [
+    "############################",
+    "#............##............#",
+    "#o####.######.##.##########o#",
+    "#............................#",
+    "#.####.##.######.##.####.##.#",
+    "#............................#",
+    "##.## ######### ## ## #####  #",
+    "  #.##   ##  ##  ##   ##.#  #",
+    "  #.##   ##  ##  ##   ##.#  #",
+    "######   ##  ##  ##   ######",
+    "     #   ##  ##  ##   #     ",
+    "     #   ##GHGH##   #     ",
+    "######   ##GHGH##   ######",
+    "#............................#",
+    "#.####.##.######.##.####.##.#",
+    "#............................#",
+    "#o####.######.##.##########o#",
+    "#............##............#",
+    "############################",
+]
 
-DIRECTIONS = [UP, DOWN, LEFT, RIGHT]
+# Pad rows
+MAZE: List[List[str]] = []
+for row in MAZE_RAW:
+    row = row.ljust(MAZE_W, EMPTY)
+    MAZE.append(list(row))
+MAZE = MAZE[:MAZE_H]
 
-# Color pair indices
-C_WALL = 1
-C_TOKEN = 2
-C_POWER = 3
-C_CLAUDE = 4
-C_BLINKY = 5    # red
-C_PINKY = 6     # magenta
-C_INKY = 7      # cyan
-C_CLYDE = 8     # yellow
-C_FRIGHTENED = 9  # blue
-C_EYES = 10     # white
-C_UI = 11       # white bold
-C_POWERMSG = 12 # red bold blink
+GHOST_HOME = (13, 14)  # center of ghost house
+GHOST_SPAWNS = [
+    (11, 13), (11, 14),
+    (12, 13), (12, 14),
+]
+CLAUDE_START_POS = (17, 14)
+
+GHOSTS = [
+    {"name": "Blinky",   "color": C_RED,    "ai": "chase",   "home": GHOST_SPAWNS[0]},
+    {"name": "Pinky",    "color": C_MAGENTA,"ai": "ambush",  "home": GHOST_SPAWNS[1]},
+    {"name": "Inky",     "color": C_CYAN,   "ai": "complex", "home": GHOST_SPAWNS[2]},
+    {"name": "Clyde",    "color": C_ORANGE, "ai": "shy",     "home": GHOST_SPAWNS[3]},
+]
+
+HIGHSCORE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "highscore.json")
+STATS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stats.json")
 
 
-class Direction(Enum):
-    UP = UP
-    DOWN = DOWN
-    LEFT = LEFT
-    RIGHT = RIGHT
-    NONE = NONE
+# ---------------------------------------------------------------------------
+# Audio (procedural with numpy)
+# ---------------------------------------------------------------------------
 
-    @property
-    def delta(self) -> Tuple[int, int]:
-        return self.value
+class Audio:
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled
+        self.sample_rate = 44100
+        self.sounds = {}
+        if self.enabled and pygame.mixer.get_init():
+            self._build_sounds()
 
-    def opposite(self) -> 'Direction':
-        opposites = {
-            Direction.UP: Direction.DOWN,
-            Direction.DOWN: Direction.UP,
-            Direction.LEFT: Direction.RIGHT,
-            Direction.RIGHT: Direction.LEFT,
-            Direction.NONE: Direction.NONE,
-        }
-        return opposites[self]
+    def _tone(self, freq: float, duration: float, volume: float = 0.5,
+              wave: str = "square") -> np.ndarray:
+        n = int(self.sample_rate * duration)
+        t = np.linspace(0, duration, n, False)
+        if wave == "square":
+            sig = np.sign(np.sin(2 * np.pi * freq * t))
+        elif wave == "saw":
+            sig = 2 * (t * freq - np.floor(t * freq + 0.5))
+        elif wave == "sine":
+            sig = np.sin(2 * np.pi * freq * t)
+        else:
+            sig = np.sin(2 * np.pi * freq * t)
+        sig = (sig * volume * 32767).astype(np.int16)
+        stereo = np.column_stack([sig, sig])
+        return stereo
+
+    def _build_sounds(self):
+        # Build small numpy-based sound buffers into pygame Sound objects
+        def make(freq, dur, vol=0.4, wave="square"):
+            arr = self._tone(freq, dur, vol, wave)
+            snd = pygame.sndarray.make_sound(arr)
+            self.sounds[hash((freq, dur, vol, wave))] = snd
+            return snd
+
+        self.snd_eat = make(660, 0.05, 0.3, "square")
+        self.snd_power = make(440, 0.3, 0.5, "sine")
+        self.snd_eat_ghost = make(880, 0.15, 0.5, "square")
+        self.snd_death = make(150, 0.8, 0.7, "saw")
+        self.snd_level = [make(660, 0.12, 0.4), make(880, 0.12, 0.4), make(1100, 0.3, 0.5)]
+        self.snd_extra = make(1200, 0.2, 0.5, "sine")
+
+    def play(self, name: str):
+        if not self.enabled:
+            return
+        try:
+            snd = getattr(self, f"snd_{name}", None)
+            if snd:
+                snd.play()
+        except Exception:
+            pass
+
+    def play_level_up(self):
+        if not self.enabled:
+            return
+        for snd in self.snd_level:
+            snd.play()
+            pygame.time.wait(120)
+
+
+# ---------------------------------------------------------------------------
+# Data classes
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Vec:
+    x: float
+    y: float
+
+    def __add__(self, o: "Vec") -> "Vec":
+        return Vec(self.x + o.x, self.y + o.y)
+
+    def __mul__(self, f: float) -> "Vec":
+        return Vec(self.x * f, self.y * f)
 
 
 @dataclass
-class Pos:
-    y: int
-    x: int
+class Particle:
+    pos: Vec
+    vel: Vec
+    life: float
+    color: Tuple[int, int, int]
+    size: float = 2.0
 
-    def __add__(self, d: Direction) -> 'Pos':
-        dy, dx = d.delta
-        return Pos(self.y + dy, self.x + dx)
+    def update(self, dt: float):
+        self.pos = self.pos + self.vel * dt
+        self.life -= dt
+        self.vel *= 0.92
 
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, Pos):
-            return NotImplemented
-        return self.y == other.y and self.x == other.x
-
-    def __hash__(self) -> int:
-        return hash((self.y, self.x))
-
-    def dist(self, other: 'Pos') -> int:
-        return abs(self.y - other.y) + abs(self.x - other.x)
+    def draw(self, surf: pygame.Surface):
+        if self.life <= 0:
+            return
+        alpha = int(255 * max(0, self.life))
+        c = (*self.color, alpha)
+        r = max(1, int(self.size * self.life))
+        pygame.draw.circle(surf, self.color, (int(self.pos.x), int(self.pos.y)), r)
 
 
-# ---------------------------------------------------------------------------
-# Maze definition (bigger, more detailed than classic)
-# ---------------------------------------------------------------------------
-# # = wall, . = token, o = power token, space = empty, G = ghost house start,
-# - = ghost house door, T = Claude start
-# ---------------------------------------------------------------------------
+@dataclass
+class Stats:
+    games_played: int = 0
+    total_score: int = 0
+    best_score: int = 0
+    dots_eaten: int = 0
+    ghosts_eaten: int = 0
+    power_tokens: int = 0
+    levels_reached: int = 1
+    play_time: float = 0.0
 
-MAZE_RAW = [
-    "################################",
-    "#..##......##....##......##..#",
-    "#o##.####.##.####.##.####.##o#",
-    "#............................#",
-    "#.##.########.##.########.##.#",
-    "#....##............##....##..#",
-    "####.## ## #### ## ## ####.##",
-    "    #.##   ####   ##.#     #",
-    "    #.##   ##  ##   ##.#     #",
-    "#####.##          ##.#####",
-    "     #.##   ####   ##.#     ",
-    "     #.##   ####   ##.#     ",
-    "#####.##   ####   ##.#####",
-    "#............................#",
-    "#.##.########.##.########.##.#",
-    "#....##............##....##..#",
-    "#o##.####.##.####.##.####.##o#",
-    "#..##......##....##......##..#",
-    "################################",
-]
+    def to_dict(self):
+        return field if False else {
+            "games_played": self.games_played,
+            "total_score": self.total_score,
+            "best_score": self.best_score,
+            "dots_eaten": self.dots_eaten,
+            "ghosts_eaten": self.ghosts_eaten,
+            "power_tokens": self.power_tokens,
+            "levels_reached": self.levels_reached,
+            "play_time": self.play_time,
+        }
 
-# Build mutable grid
-MAZE: List[List[str]] = [list(row) for row in MAZE_RAW]
-MAZE_H = len(MAZE)
-MAZE_W = max(len(row) for row in MAZE)
-
-# Pad rows to same width
-for row in MAZE:
-    while len(row) < MAZE_W:
-        row.append(EMPTY)
-
-# Locate special tiles
-GHOST_HOUSE_POS = Pos(9, 17)          # center of ghost house
-GHOST_SPAWNS = [
-    Pos(8, 16), Pos(8, 17),
-    Pos(9, 16), Pos(9, 17),
-]
-CLAUDE_START = Pos(18, 18)
-
-GHOST_NAMES_COLORS = [
-    ("Blinky", C_BLINKY),   # red - chases directly
-    ("Pinky", C_PINKY),     # magenta - ambushes ahead
-    ("Inky", C_INKY),       # cyan - complex targeting
-    ("Clyde", C_CLYDE),     # yellow - chases then retreats
-]
+    @classmethod
+    def from_dict(cls, d):
+        return cls(**{k: d.get(k, v) for k, v in cls.__dataclass_fields__.items() if k in d})
 
 
 # ---------------------------------------------------------------------------
-# High score persistence
+# Persistence
 # ---------------------------------------------------------------------------
 
-def load_highscore() -> int:
+def load_json(path: str, default):
     try:
-        with open(HIGHSCORE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return int(data.get("highscore", 0))
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
-        return 0
+        return default
 
 
-def save_highscore(score: int) -> None:
+def save_json(path: str, data):
     try:
-        with open(HIGHSCORE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"highscore": score}, f, ensure_ascii=False, indent=2)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
 
 # ---------------------------------------------------------------------------
-# Claude animation frames (spiral/C icon)
+# Claude icon (spiral) drawing
 # ---------------------------------------------------------------------------
 
-CLAUDE_FRAMES = [
-    "🅒",
-    "🅒",
-    "C",
-    "🅒",
-]
+def draw_claude_icon(surf: pygame.Surface, center: Tuple[int, int], size: int,
+                     angle: float, open_mouth: bool = False):
+    """Draw Claude Code spiral icon procedurally."""
+    cx, cy = center
+    # Outer circle body
+    pygame.draw.circle(surf, C_CLAUDE_BODY, (cx, cy), size // 2, width=max(2, size // 10))
+    pygame.draw.circle(surf, C_CLAUDE_SPIRAL, (cx, cy), size // 2, width=max(2, size // 12))
 
-# Simple ASCII Claude face for title screen
-CLAUDE_ASCII = [
-    "      🅒      ",
-    "     (o o)    ",
-    "      | |     ",
-    "     /   \\    ",
-    "    |     |   ",
-]
+    # Spiral
+    turns = 3
+    points = []
+    for i in range(turns * 60 + 1):
+        t = i / (turns * 60) * turns * 2 * math.pi
+        r = size * 0.32 * (i / (turns * 60))
+        x = cx + r * math.cos(t + angle)
+        y = cy + r * math.sin(t + angle)
+        points.append((x, y))
+    if len(points) > 1:
+        pygame.draw.lines(surf, C_CLAUDE_SPIRAL, False, points, max(2, size // 14))
+
+    # Dot at end
+    if points:
+        pygame.draw.circle(surf, C_CLAUDE_SPIRAL, (int(points[-1][0]), int(points[-1][1])), max(2, size // 10))
+
+    # Mouth if open
+    if open_mouth:
+        mw = size // 3
+        mh = size // 4
+        pygame.draw.ellipse(surf, C_BLACK, (cx - mw // 2, cy - mh // 2, mw, mh))
 
 
 # ---------------------------------------------------------------------------
-# Ghost class
+# Entities
 # ---------------------------------------------------------------------------
 
 class Ghost:
-    def __init__(self, name: str, color_pair: int, start: Pos):
+    def __init__(self, name: str, color: Tuple[int, int, int], ai: str,
+                 home: Tuple[int, int], start: Tuple[int, int]):
         self.name = name
-        self.color_pair = color_pair
+        self.color = color
+        self.ai = ai
+        self.home = home
         self.start = start
-        self.pos = Pos(start.y, start.x)
-        self.dir = Direction.NONE
-        self.next_dir = Direction.NONE
-        self.frightened = False
-        self.frightened_timer = 0
-        self.eaten = False  # returning to house as eyes
-        self.in_house = True
-        self.house_timer = 0  # frames before leaving house
-        self.speed = 2        # move every N frames
-        self.speed_counter = 0
+        self.reset()
 
-    def reset(self) -> None:
-        self.pos = Pos(self.start.y, self.start.x)
-        self.dir = Direction.NONE
-        self.next_dir = Direction.NONE
+    def reset(self):
+        self.pos = Vec(*self.start)
+        self.dir = Vec(0, 0)
+        self.next_dir = Vec(0, 0)
         self.frightened = False
-        self.frightened_timer = 0
+        self.fright_timer = 0
         self.eaten = False
         self.in_house = True
-        self.house_timer = random.randint(40, 120)
-        self.speed = 2
-        self.speed_counter = 0
+        self.house_timer = random.randint(60, 180)
+        self.speed = 1.5
+        self.frame = 0
 
-    def can_move(self, maze: List[List[str]], p: Pos) -> bool:
-        if p.y < 0 or p.y >= len(maze) or p.x < 0 or p.x >= len(maze[0]):
-            return False
-        tile = maze[p.y][p.x]
-        if tile == WALL:
-            return False
-        return True
+    def tile(self) -> Tuple[int, int]:
+        return (int(self.pos.y // TILE), int(self.pos.x // TILE))
 
-    def valid_dirs(self, maze: List[List[str]]) -> List[Direction]:
+    def can_move(self, maze, tx: int, ty: int) -> bool:
+        if ty < 0 or ty >= len(maze) or tx < 0 or tx >= len(maze[0]):
+            return False
+        t = maze[ty][tx]
+        return t != WALL
+
+    def valid_dirs(self, maze) -> List[Vec]:
+        cx, cy = int(self.pos.x), int(self.pos.y)
         out = []
-        for d in DIRECTIONS:
-            p = self.pos + d
-            if self.can_move(maze, p):
+        for d in [Vec(0, -1), Vec(0, 1), Vec(-1, 0), Vec(1, 0)]:
+            nx = (cx + int(d.x * TILE)) // TILE
+            ny = (cy + int(d.y * TILE)) // TILE
+            if self.can_move(maze, nx, ny):
                 out.append(d)
         return out
 
-    def choose_target(self, claude: Pos, claude_dir: Direction,
-                      ghosts: List['Ghost'], mode: str) -> Pos:
-        """Return target tile for this ghost based on AI personality."""
+    def target(self, claude: Vec, claude_dir: Vec, ghosts: List["Ghost"], mode: str) -> Vec:
+        if self.eaten:
+            return Vec(GHOST_HOME[1] * TILE, GHOST_HOME[0] * TILE)
         if mode == "scatter":
-            # Each ghost has a corner target
             corners = {
-                "Blinky": Pos(1, 1),
-                "Pinky": Pos(1, MAZE_W - 2),
-                "Inky": Pos(MAZE_H - 2, 1),
-                "Clyde": Pos(MAZE_H - 2, MAZE_W - 2),
+                "Blinky": Vec(1 * TILE, 1 * TILE),
+                "Pinky": Vec((MAZE_W - 2) * TILE, 1 * TILE),
+                "Inky": Vec(1 * TILE, (MAZE_H - 2) * TILE),
+                "Clyde": Vec((MAZE_W - 2) * TILE, (MAZE_H - 2) * TILE),
             }
-            return corners.get(self.name, Pos(1, 1))
-
+            return corners.get(self.name, Vec(TILE, TILE))
         if mode == "chase":
-            if self.name == "Blinky":
-                return Pos(claude.y, claude.x)
-            if self.name == "Pinky":
-                # 4 tiles ahead of Claude
-                d = claude_dir if claude_dir != Direction.NONE else Direction.UP
-                p = Pos(claude.y, claude.x)
-                for _ in range(4):
-                    p = p + d
-                return p
-            if self.name == "Inky":
-                # Vector: 2 tiles ahead of Claude, doubled from Blinky
-                d = claude_dir if claude_dir != Direction.NONE else Direction.UP
-                ahead = Pos(claude.y, claude.x)
-                for _ in range(2):
-                    ahead = ahead + d
+            if self.ai == "chase":
+                return Vec(claude.x, claude.y)
+            if self.ai == "ambush":
+                ahead = Vec(claude.x + claude_dir.x * 4 * TILE,
+                            claude.y + claude_dir.y * 4 * TILE)
+                return ahead
+            if self.ai == "complex":
+                ahead = Vec(claude.x + claude_dir.x * 2 * TILE,
+                            claude.y + claude_dir.y * 2 * TILE)
                 blinky = ghosts[0] if ghosts else None
                 if blinky:
-                    vec = Pos(ahead.y - blinky.pos.y, ahead.x - blinky.pos.x)
-                    return Pos(ahead.y + vec.y, ahead.x + vec.x)
+                    vec = Vec(ahead.x - blinky.pos.x, ahead.y - blinky.pos.y)
+                    return Vec(ahead.x + vec.x, ahead.y + vec.y)
                 return ahead
-            if self.name == "Clyde":
-                if claude.dist(self.pos) > 8:
-                    return Pos(claude.y, claude.x)
-                else:
-                    return Pos(MAZE_H - 2, MAZE_W - 2)
+            if self.ai == "shy":
+                if abs(claude.x - self.pos.x) + abs(claude.y - self.pos.y) > 8 * TILE:
+                    return Vec(claude.x, claude.y)
+                return Vec((MAZE_W - 2) * TILE, (MAZE_H - 2) * TILE)
+        return Vec(claude.x, claude.y)
 
-        # frightened: random valid
-        return self.pos
-
-    def pick_move(self, maze: List[List[str]], target: Pos,
-                  forbidden: Direction) -> Direction:
+    def pick_move(self, maze, target: Vec, forbidden: Vec) -> Vec:
         valids = self.valid_dirs(maze)
         if not valids:
-            return Direction.NONE
-        # Never reverse unless only option
-        if len(valids) > 1 and forbidden != Direction.NONE:
-            valids = [d for d in valids if d != forbidden]
+            return Vec(0, 0)
+        if len(valids) > 1 and forbidden.x != 0 or forbidden.y != 0:
+            inv = Vec(-forbidden.x, -forbidden.y)
+            valids = [d for d in valids if not (d.x == inv.x and d.y == inv.y)]
             if not valids:
                 valids = self.valid_dirs(maze)
-        # Choose direction minimizing distance to target
         best = valids[0]
-        best_dist = (self.pos + best).dist(target)
+        best_d = (Vec(self.pos.x + best.x * TILE, self.pos.y + best.y * TILE) - target).x ** 2 + \
+                 (Vec(self.pos.x + best.x * TILE, self.pos.y + best.y * TILE) - target).y ** 2
         for d in valids[1:]:
-            d2 = (self.pos + d).dist(target)
-            if d2 < best_dist:
+            p = Vec(self.pos.x + d.x * TILE, self.pos.y + d.y * TILE)
+            d2 = (p.x - target.x) ** 2 + (p.y - target.y) ** 2
+            if d2 < best_d:
                 best = d
-                best_dist = d2
+                best_d = d2
         return best
 
-    def update(self, maze: List[List[str]], claude: Pos, claude_dir: Direction,
-               ghosts: List['Ghost'], mode: str) -> None:
-        self.speed_counter += 1
-        if self.speed_counter < self.speed:
-            return
-        self.speed_counter = 0
+    def update(self, maze, claude: Vec, claude_dir: Vec, ghosts: List["Ghost"],
+               mode: str, power_mode: bool):
+        self.frame = (self.frame + 1) % 20
 
-        # Frightened timer
         if self.frightened:
-            self.frightened_timer -= 1
-            if self.frightened_timer <= 0:
+            self.fright_timer -= 1
+            if self.fright_timer <= 0:
                 self.frightened = False
-                self.speed = 2
+                self.speed = 1.5
 
-        # Ghost house logic
         if self.in_house:
             self.house_timer -= 1
             if self.house_timer <= 0:
                 self.in_house = False
-                # exit house upward
-                self.dir = Direction.UP
+                self.dir = Vec(0, -1)
             else:
-                # wander inside house
-                self.dir = Direction(random.choice([Direction.UP, Direction.DOWN,
-                                                    Direction.LEFT, Direction.RIGHT]))
+                self.dir = Vec(random.choice([-1, 0, 1]), random.choice([-1, 0, 1]))
             self._step(maze)
             return
 
         if self.eaten:
-            # Return to ghost house
-            target = GHOST_HOUSE_POS
-            new_dir = self.pick_move(maze, target, self.dir.opposite())
-            if new_dir != Direction.NONE:
-                self.dir = new_dir
+            target = Vec(GHOST_HOME[1] * TILE, GHOST_HOME[0] * TILE)
+            self.dir = self.pick_move(maze, target, Vec(-self.dir.x, -self.dir.y))
             self._step(maze)
-            if self.pos == GHOST_HOUSE_POS:
+            tx, ty = self.tile()
+            if (ty, tx) == GHOST_HOME:
                 self.eaten = False
                 self.in_house = True
                 self.house_timer = 60
                 self.frightened = False
-                self.speed = 2
+                self.speed = 1.5
             return
 
-        # Normal mode
-        target = self.choose_target(claude, claude_dir, ghosts, mode)
-        new_dir = self.pick_move(maze, target, self.dir.opposite())
-        if new_dir != Direction.NONE:
-            self.dir = new_dir
+        tgt = self.target(claude, claude_dir, ghosts, mode)
+        self.dir = self.pick_move(maze, tgt, Vec(-self.dir.x, -self.dir.y))
         self._step(maze)
 
-    def _step(self, maze: List[List[str]]) -> None:
-        nxt = self.pos + self.dir
-        # Tunnel wrap
-        if nxt.x < 0:
-            nxt.x = MAZE_W - 1
-        elif nxt.x >= MAZE_W:
-            nxt.x = 0
-        if self.can_move(maze, nxt):
-            self.pos = nxt
+    def _step(self, maze):
+        nx = self.pos.x + self.dir.x * self.speed
+        ny = self.pos.y + self.dir.y * self.speed
+        # tunnel wrap
+        if nx < 0:
+            nx = (MAZE_W - 1) * TILE
+        elif nx >= MAZE_W * TILE:
+            nx = 0
+        # wall check at tile level
+        tx = int(nx // TILE)
+        ty = int(ny // TILE)
+        if self.can_move(maze, tx, ty):
+            self.pos = Vec(nx, ny)
         else:
-            # Try any valid dir
-            for d in DIRECTIONS:
-                p2 = self.pos + d
-                if self.can_move(maze, p2):
-                    self.dir = d
-                    self.pos = p2
-                    break
+            # try to slide
+            self.dir = Vec(0, 0)
 
-    def frighten(self, duration: int = 80) -> None:
+    def frighten(self, duration: int = 400):
         if not self.eaten and not self.in_house:
             self.frightened = True
-            self.frightened_timer = duration
-            self.speed = 3
+            self.fright_timer = duration
+            self.speed = 1.0
 
-    def eat_ghost(self) -> None:
+    def eat_ghost(self):
         self.eaten = True
         self.frightened = False
-        self.speed = 4
+        self.speed = 3.0
+
+    def draw(self, surf: pygame.Surface, offset_x: int, offset_y: int):
+        cx = int(self.pos.x) + offset_x
+        cy = int(self.pos.y) + offset_y
+        r = TILE // 2 - 2
+        if self.eaten:
+            # eyes
+            pygame.draw.circle(surf, C_WHITE, (cx, cy), r)
+            pygame.draw.circle(surf, C_BLACK, (cx + 4, cy - 2), 3)
+            pygame.draw.circle(surf, C_BLACK, (cx - 4, cy - 2), 3)
+        elif self.frightened:
+            col = C_BLUE if (self.frame // 10) % 2 == 0 else C_WHITE
+            pygame.draw.circle(surf, col, (cx, cy), r)
+            # scared eyes
+            pygame.draw.circle(surf, C_WHITE, (cx + 4, cy - 2), 3)
+            pygame.draw.circle(surf, C_WHITE, (cx - 4, cy - 2), 3)
+            pygame.draw.circle(surf, C_BLACK, (cx + 5, cy - 2), 2)
+            pygame.draw.circle(surf, C_BLACK, (cx - 5, cy - 2), 2)
+        else:
+            pygame.draw.circle(surf, self.color, (cx, cy), r)
+            # eyes
+            pygame.draw.circle(surf, C_WHITE, (cx + 4, cy - 3), 4)
+            pygame.draw.circle(surf, C_WHITE, (cx - 4, cy - 3), 4)
+            pygame.draw.circle(surf, C_BLACK, (cx + 5, cy - 3), 2)
+            pygame.draw.circle(surf, C_BLACK, (cx - 5, cy - 3), 2)
+
+
+class Claude:
+    def __init__(self, start: Tuple[int, int]):
+        self.start = start
+        self.reset()
+
+    def reset(self):
+        self.pos = Vec(self.start[1] * TILE, self.start[0] * TILE)
+        self.dir = Vec(0, 0)
+        self.next_dir = Vec(0, 0)
+        self.frame = 0
+        self.radius = TILE // 2 - 2
+
+    def tile(self) -> Tuple[int, int]:
+        return (int(self.pos.y // TILE), int(self.pos.x // TILE))
+
+    def can_move(self, maze, d: Vec) -> bool:
+        tx = int((self.pos.x + d.x * TILE) // TILE)
+        ty = int((self.pos.y + d.y * TILE) // TILE)
+        if ty < 0 or ty >= len(maze) or tx < 0 or tx >= len(maze[0]):
+            return False
+        return maze[ty][tx] != WALL
+
+    def update(self, maze):
+        self.frame = (self.frame + 1) % 40
+        # buffered turn
+        if self.next_dir.x != 0 or self.next_dir.y != 0:
+            if self.can_move(maze, self.next_dir):
+                self.dir = self.next_dir
+                self.next_dir = Vec(0, 0)
+
+        if self.dir.x != 0 or self.dir.y != 0:
+            nx = self.pos.x + self.dir.x * 2.2
+            ny = self.pos.y + self.dir.y * 2.2
+            # tunnel wrap
+            if nx < 0:
+                nx = (MAZE_W - 1) * TILE
+            elif nx >= MAZE_W * TILE:
+                nx = 0
+            tx = int(nx // TILE)
+            ty = int(ny // TILE)
+            if 0 <= ty < len(maze) and 0 <= tx < len(maze[0]) and maze[ty][tx] != WALL:
+                self.pos = Vec(nx, ny)
+            else:
+                self.dir = Vec(0, 0)
+
+    def draw(self, surf: pygame.Surface, offset_x: int, offset_y: int):
+        cx = int(self.pos.x) + offset_x
+        cy = int(self.pos.y) + offset_y
+        open_mouth = (self.frame // 10) % 2 == 0
+        draw_claude_icon(surf, (cx, cy), TILE - 4, self.frame * 0.15, open_mouth)
+
+
+# ---------------------------------------------------------------------------
+# Particles
+# ---------------------------------------------------------------------------
+
+class ParticleSystem:
+    def __init__(self):
+        self.particles: List[Particle] = []
+
+    def burst(self, pos: Vec, color: Tuple[int, int, int], count: int = 12):
+        for _ in range(count):
+            ang = random.random() * 2 * math.pi
+            sp = random.uniform(20, 120)
+            self.particles.append(Particle(
+                Vec(pos.x, pos.y),
+                Vec(math.cos(ang) * sp, math.sin(ang) * sp),
+                random.uniform(0.3, 0.8),
+                color,
+                random.uniform(2, 5),
+            ))
+
+    def update(self, dt: float):
+        for p in self.particles:
+            p.update(dt)
+        self.particles = [p for p in self.particles if p.life > 0]
+
+    def draw(self, surf: pygame.Surface):
+        for p in self.particles:
+            p.draw(surf)
 
 
 # ---------------------------------------------------------------------------
@@ -400,566 +563,525 @@ class Ghost:
 # ---------------------------------------------------------------------------
 
 class Game:
-    def __init__(self, stdscr):
-        self.stdscr = stdscr
-        self.height, self.width = stdscr.getmaxyx()
-        self.maze = [row[:] for row in MAZE]
-        self.score = 0
-        self.highscore = load_highscore()
-        self.lives = 3
-        self.level = 1
-        self.tokens_total = self.count_tokens()
-        self.tokens_eaten = 0
-        self.fruit_score = 100
+    def __init__(self):
+        pygame.init()
+        pygame.mixer.init()
+        self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
+        pygame.display.set_caption(TITLE)
+        self.clock = pygame.time.Clock()
+        self.font = pygame.font.SysFont("monospace", 20, bold=True)
+        self.font_big = pygame.font.SysFont("monospace", 48, bold=True)
+        self.font_small = pygame.font.SysFont("monospace", 16)
 
-        self.claude_pos = Pos(CLAUDE_START.y, CLAUDE_START.x)
-        self.claude_dir = Direction.NONE
-        self.claude_next = Direction.NONE
-        self.claude_anim_frame = 0
+        self.audio = Audio(enabled=True)
+        self.stats = Stats.from_dict(load_json(STATS_FILE, {}))
+        self.highscore = load_json(HIGHSCORE_FILE, {"highscore": 0})["highscore"]
 
-        self.ghosts: List[Ghost] = []
-        for i, (name, c) in enumerate(GHOST_NAMES_COLORS):
-            self.ghosts.append(Ghost(name, c, GHOST_SPAWNS[i % len(GHOST_SPAWNS)]))
+        self.difficulty = "normal"  # easy, normal, hard
+        self.sound = True
+        self.audio.enabled = self.sound
 
-        self.mode = "chase"  # chase / scatter
-        self.mode_timer = 0
-        self.scatter_interval = 400
-        self.chase_interval = 600
-
-        self.power_mode = False
-        self.power_timer = 0
-        self.ghosts_eaten_streak = 0
-
-        self.game_state = "TITLE"  # TITLE, PLAYING, PAUSED, GAMEOVER, WIN, LEVELUP
+        self.reset_game()
+        self.state = "TITLE"  # TITLE, PLAYING, PAUSED, GAMEOVER, WIN, LEVELUP, HIGHSCORES, SETTINGS
         self.message = ""
-        self.message_timer = 0
+        self.message_timer = 0.0
+        self.level_start_time = 0.0
+        self.play_session_time = 0.0
 
-        self.init_curses()
-        self.draw_title()
+    # -- persistence --------------------------------------------------------
 
-    # -- curses setup -------------------------------------------------------
-
-    def init_curses(self) -> None:
-        curses.start_color()
-        curses.use_default_colors()
-        curses.curs_set(0)
-        self.stdscr.nodelay(True)
-        self.stdscr.keypad(True)
-
-        curses.init_pair(C_WALL, curses.COLOR_BLUE, -1)
-        curses.init_pair(C_TOKEN, curses.COLOR_YELLOW, -1)
-        curses.init_pair(C_POWER, curses.COLOR_CYAN, -1)
-        curses.init_pair(C_CLAUDE, curses.COLOR_GREEN, -1)
-        curses.init_pair(C_BLINKY, curses.COLOR_RED, -1)
-        curses.init_pair(C_PINKY, curses.COLOR_MAGENTA, -1)
-        curses.init_pair(C_INKY, curses.COLOR_CYAN, -1)
-        curses.init_pair(C_CLYDE, curses.COLOR_YELLOW, -1)
-        curses.init_pair(C_FRIGHTENED, curses.COLOR_BLUE, -1)
-        curses.init_pair(C_EYES, curses.COLOR_WHITE, -1)
-        curses.init_pair(C_UI, curses.COLOR_WHITE, -1)
-        curses.init_pair(C_POWERMSG, curses.COLOR_RED, -1)
-
-    # -- helpers ------------------------------------------------------------
-
-    def count_tokens(self) -> int:
-        return sum(
-            row.count(TOKEN) + row.count(POWER_TOKEN)
-            for row in self.maze
-        )
-
-    def can_move(self, p: Pos) -> bool:
-        if p.y < 0 or p.y >= MAZE_H or p.x < 0 or p.x >= MAZE_W:
-            return False
-        return self.maze[p.y][p.x] != WALL
-
-    def tile_at(self, p: Pos) -> str:
-        if 0 <= p.y < MAZE_H and 0 <= p.x < MAZE_W:
-            return self.maze[p.y][p.x]
-        return WALL
-
-    def eat_token(self, p: Pos) -> None:
-        tile = self.maze[p.y][p.x]
-        if tile == TOKEN:
-            self.maze[p.y][p.x] = EMPTY
-            self.score += 10
-            self.tokens_eaten += 1
-        elif tile == POWER_TOKEN:
-            self.maze[p.y][p.x] = EMPTY
-            self.score += 50
-            self.tokens_eaten += 1
-            self.activate_power()
-
-    def activate_power(self) -> None:
-        self.power_mode = True
-        self.power_timer = 100
-        self.ghosts_eaten_streak = 0
-        for g in self.ghosts:
-            if not g.in_house and not g.eaten:
-                g.frighten(100)
-
-    def toggle_pause(self) -> None:
-        if self.game_state == "PLAYING":
-            self.game_state = "PAUSED"
-        elif self.game_state == "PAUSED":
-            self.game_state = "PLAYING"
-
-    # -- input --------------------------------------------------------------
-
-    def handle_input(self, key: int) -> bool:
-        """Return False if should quit."""
-        if key == -1:
-            return True
-
-        if self.game_state == "TITLE":
-            if key in (ord(" "), ord("\n"), ord("\r"), ord("p"), ord("P")):
-                self.start_game()
-            elif key in (ord("q"), ord("Q"), 27):
-                return False
-            return True
-
-        if self.game_state == "GAMEOVER":
-            if key in (ord(" "), ord("\n"), ord("\r")):
-                self.draw_title()
-                self.game_state = "TITLE"
-            elif key in (ord("q"), ord("Q"), 27):
-                return False
-            return True
-
-        if self.game_state == "WIN":
-            if key in (ord(" "), ord("\n"), ord("\r")):
-                self.next_level()
-            elif key in (ord("q"), ord("Q"), 27):
-                return False
-            return True
-
-        if self.game_state == "LEVELUP":
-            if key in (ord(" "), ord("\n"), ord("\r")):
-                self.start_level()
-            return True
-
-        if self.game_state == "PAUSED":
-            if key in (ord("p"), ord("P")):
-                self.toggle_pause()
-            elif key in (ord("q"), ord("Q"), 27):
-                return False
-            return True
-
-        # PLAYING
-        if key in (curses.KEY_UP, ord("w"), ord("W")):
-            self.claude_next = Direction.UP
-        elif key in (curses.KEY_DOWN, ord("s"), ord("S")):
-            self.claude_next = Direction.DOWN
-        elif key in (curses.KEY_LEFT, ord("a"), ord("A")):
-            self.claude_next = Direction.LEFT
-        elif key in (curses.KEY_RIGHT, ord("d"), ord("D")):
-            self.claude_next = Direction.RIGHT
-        elif key in (ord("p"), ord("P")):
-            self.toggle_pause()
-        elif key in (ord("q"), ord("Q"), 27):
-            return False
-        return True
+    def save_all(self):
+        save_json(HIGHSCORE_FILE, {"highscore": self.highscore})
+        save_json(STATS_FILE, self.stats.to_dict())
 
     # -- game flow ----------------------------------------------------------
 
-    def start_game(self) -> None:
+    def reset_game(self):
         self.score = 0
         self.lives = 3
         self.level = 1
-        self.tokens_total = self.count_tokens()
-        self.tokens_eaten = 0
         self.maze = [row[:] for row in MAZE]
-        self.start_level()
-        self.game_state = "PLAYING"
-
-    def start_level(self) -> None:
-        self.claude_pos = Pos(CLAUDE_START.y, CLAUDE_START.x)
-        self.claude_dir = Direction.NONE
-        self.claude_next = Direction.NONE
-        self.mode = "chase"
-        self.mode_timer = 0
+        self.dots_total = self.count_dots()
+        self.dots_eaten = 0
+        self.claude = Claude(CLAUDE_START_POS)
+        self.ghosts = [
+            Ghost(g["name"], g["color"], g["ai"], g["home"], g["home"])
+            for g in GHOSTS
+        ]
         self.power_mode = False
         self.power_timer = 0
         self.ghosts_eaten_streak = 0
+        self.mode = "chase"
+        self.mode_timer = 0
+        self.particles = ParticleSystem()
+        self.level_start_time = pygame.time.get_ticks() / 1000.0
+
+    def count_dots(self) -> int:
+        return sum(row.count(DOT) + row.count(POWER) for row in self.maze)
+
+    def start_level(self):
+        self.claude = Claude(CLAUDE_START_POS)
         for g in self.ghosts:
             g.reset()
-        self.game_state = "PLAYING"
+        self.power_mode = False
+        self.power_timer = 0
+        self.ghosts_eaten_streak = 0
+        self.mode = "chase"
+        self.mode_timer = 0
+        self.state = "PLAYING"
+        self.level_start_time = pygame.time.get_ticks() / 1000.0
 
-    def next_level(self) -> None:
+    def next_level(self):
         self.level += 1
-        self.tokens_total = self.count_tokens()
-        self.tokens_eaten = 0
+        self.stats.levels_reached = max(self.stats.levels_reached, self.level)
+        self.dots_total = self.count_dots()
+        self.dots_eaten = 0
         self.maze = [row[:] for row in MAZE]
         self.start_level()
-        self.game_state = "PLAYING"
+        self.state = "LEVELUP"
+        self.message = f"LEVEL {self.level}"
+        self.message_timer = 2.0
+        if self.sound:
+            self.audio.play_level_up()
 
-    def lose_life(self) -> None:
+    def lose_life(self):
         self.lives -= 1
         if self.lives <= 0:
             if self.score > self.highscore:
                 self.highscore = self.score
-                save_highscore(self.highscore)
-            self.game_state = "GAMEOVER"
+            self.stats.games_played += 1
+            self.stats.total_score += self.score
+            self.stats.best_score = max(self.stats.best_score, self.score)
+            self.save_all()
+            self.state = "GAMEOVER"
+            if self.sound:
+                self.audio.play("death")
         else:
-            self.claude_pos = Pos(CLAUDE_START.y, CLAUDE_START.x)
-            self.claude_dir = Direction.NONE
-            self.claude_next = Direction.NONE
-            self.power_mode = False
-            self.power_timer = 0
+            self.claude = Claude(CLAUDE_START_POS)
             for g in self.ghosts:
                 g.reset()
-            # small pause handled by message
+            self.power_mode = False
+            self.power_timer = 0
+            self.state = "PLAYING"
             self.message = "LIFE LOST"
-            self.message_timer = 30
+            self.message_timer = 2.0
 
-    def check_win(self) -> None:
-        if self.tokens_eaten >= self.tokens_total:
+    def check_win(self):
+        if self.dots_eaten >= self.dots_total:
             if self.score > self.highscore:
                 self.highscore = self.score
-                save_highscore(self.highscore)
-            self.game_state = "WIN"
+            self.stats.games_played += 1
+            self.stats.total_score += self.score
+            self.stats.best_score = max(self.stats.best_score, self.score)
+            self.save_all()
+            self.state = "WIN"
 
-    # -- updates ------------------------------------------------------------
+    # -- input --------------------------------------------------------------
 
-    def update_claude(self) -> None:
-        # Try to change direction (buffered turn)
-        if self.claude_next != Direction.NONE:
-            p = self.claude_pos + self.claude_next
-            if self.can_move(p):
-                self.claude_dir = self.claude_next
-                self.claude_next = Direction.NONE
-            elif self.claude_dir != Direction.NONE:
-                # try to keep current if blocked? no, just wait
-                pass
+    def handle_event(self, event: pygame.event.Event) -> bool:
+        """Return False if should quit."""
+        if event.type == pygame.QUIT:
+            return False
 
-        # Move
-        if self.claude_dir != Direction.NONE:
-            nxt = self.claude_pos + self.claude_dir
-            # Tunnel wrap
-            if nxt.x < 0:
-                nxt.x = MAZE_W - 1
-            elif nxt.x >= MAZE_W:
-                nxt.x = 0
-            if self.can_move(nxt):
-                self.claude_pos = nxt
-                self.eat_token(self.claude_pos)
-            else:
-                self.claude_dir = Direction.NONE
+        if event.type == pygame.KEYDOWN:
+            if self.state == "TITLE":
+                if event.key in (pygame.K_SPACE, pygame.K_RETURN):
+                    self.start_level()
+                elif event.key == pygame.K_h:
+                    self.state = "HIGHSCORES"
+                elif event.key == pygame.K_s:
+                    self.state = "SETTINGS"
+                elif event.key == pygame.K_q:
+                    return False
+            elif self.state == "HIGHSCORES":
+                if event.key in (pygame.K_ESCAPE, pygame.K_SPACE, pygame.K_RETURN):
+                    self.state = "TITLE"
+            elif self.state == "SETTINGS":
+                if event.key == pygame.K_ESCAPE:
+                    self.state = "TITLE"
+                elif event.key == pygame.K_1:
+                    self.difficulty = "easy"
+                elif event.key == pygame.K_2:
+                    self.difficulty = "normal"
+                elif event.key == pygame.K_3:
+                    self.difficulty = "hard"
+                elif event.key == pygame.K_m:
+                    self.sound = not self.sound
+                    self.audio.enabled = self.sound
+            elif self.state == "PAUSED":
+                if event.key == pygame.K_p:
+                    self.state = "PLAYING"
+                elif event.key == pygame.K_q:
+                    self.state = "TITLE"
+            elif self.state == "GAMEOVER":
+                if event.key in (pygame.K_SPACE, pygame.K_RETURN):
+                    self.reset_game()
+                    self.state = "TITLE"
+                elif event.key == pygame.K_q:
+                    return False
+            elif self.state == "WIN":
+                if event.key in (pygame.K_SPACE, pygame.K_RETURN):
+                    self.next_level()
+                elif event.key == pygame.K_q:
+                    return False
+            elif self.state == "LEVELUP":
+                if event.key in (pygame.K_SPACE, pygame.K_RETURN):
+                    self.start_level()
+            elif self.state == "PLAYING":
+                if event.key in (pygame.K_w, pygame.K_UP):
+                    self.claude.next_dir = Vec(0, -1)
+                elif event.key in (pygame.K_s, pygame.K_DOWN):
+                    self.claude.next_dir = Vec(0, 1)
+                elif event.key in (pygame.K_a, pygame.K_LEFT):
+                    self.claude.next_dir = Vec(-1, 0)
+                elif event.key in (pygame.K_d, pygame.K_RIGHT):
+                    self.claude.next_dir = Vec(1, 0)
+                elif event.key == pygame.K_p:
+                    self.state = "PAUSED"
+                elif event.key == pygame.K_q:
+                    self.state = "TITLE"
+        return True
 
-        self.claude_anim_frame = (self.claude_anim_frame + 1) % len(CLAUDE_FRAMES)
+    # -- update -------------------------------------------------------------
 
-    def update_ghosts(self) -> None:
-        # Mode switching chase/scatter
-        self.mode_timer += 1
-        if self.mode == "chase" and self.mode_timer >= self.chase_interval:
+    def update(self, dt: float):
+        if self.state != "PLAYING":
+            if self.message_timer > 0:
+                self.message_timer -= dt
+                if self.message_timer <= 0:
+                    self.message = ""
+            return
+
+        # difficulty speed modifier
+        speed_mod = {"easy": 0.9, "normal": 1.0, "hard": 1.15}[self.difficulty]
+
+        self.claude.update(self.maze)
+
+        # mode switching
+        self.mode_timer += dt * 60
+        if self.mode == "chase" and self.mode_timer >= 600 * speed_mod:
             self.mode = "scatter"
             self.mode_timer = 0
-        elif self.mode == "scatter" and self.mode_timer >= self.scatter_interval:
+        elif self.mode == "scatter" and self.mode_timer >= 400 * speed_mod:
             self.mode = "chase"
             self.mode_timer = 0
 
-        for g in self.ghosts:
-            g.update(self.maze, self.claude_pos, self.claude_dir,
-                     self.ghosts, self.mode)
+        claude_dir = self.claude.dir
+        if claude_dir.x == 0 and claude_dir.y == 0:
+            claude_dir = Vec(0, -1)
 
-            # Collision
-            if g.pos == self.claude_pos:
+        for g in self.ghosts:
+            g.update(self.maze, self.claude.pos, claude_dir, self.ghosts,
+                     self.mode, self.power_mode)
+
+            # collision
+            dist = math.hypot(self.claude.pos.x - g.pos.x, self.claude.pos.y - g.pos.y)
+            if dist < TILE * 0.6:
                 if g.eaten:
                     continue
                 if self.power_mode and g.frightened:
                     g.eat_ghost()
-                    self.score += 200 * (2 ** self.ghosts_eaten_streak)
                     self.ghosts_eaten_streak += 1
-                    self.message = f"+{200 * (2 ** (self.ghosts_eaten_streak - 1))} GHOST!"
-                    self.message_timer = 40
+                    pts = 200 * (2 ** (self.ghosts_eaten_streak - 1))
+                    self.score += pts
+                    self.stats.ghosts_eaten += 1
+                    self.particles.burst(g.pos, C_WHITE, 18)
+                    if self.sound:
+                        self.audio.play("eat_ghost")
+                    self.message = f"+{pts} GHOST!"
+                    self.message_timer = 1.0
                 else:
                     self.lose_life()
                     return
 
+        # dot eating
+        ty, tx = self.claude.tile()
+        if 0 <= ty < len(self.maze) and 0 <= tx < len(self.maze[0]):
+            cell = self.maze[ty][tx]
+            if cell == DOT:
+                self.maze[ty][tx] = EMPTY
+                self.score += 10
+                self.dots_eaten += 1
+                self.stats.dots_eaten += 1
+                self.particles.burst(
+                    Vec(self.claude.pos.x, self.claude.pos.y), C_YELLOW, 5)
+                if self.sound:
+                    self.audio.play("eat")
+            elif cell == POWER:
+                self.maze[ty][tx] = EMPTY
+                self.score += 50
+                self.dots_eaten += 1
+                self.stats.power_tokens += 1
+                self.power_mode = True
+                self.power_timer = 7.0 * 60  # frames-ish, handled below
+                self.ghosts_eaten_streak = 0
+                for g in self.ghosts:
+                    if not g.in_house and not g.eaten:
+                        g.frighten(400)
+                self.particles.burst(
+                    Vec(self.claude.pos.x, self.claude.pos.y), C_CYAN, 20)
+                if self.sound:
+                    self.audio.play("power")
+
+        # power timer
         if self.power_mode:
-            self.power_timer -= 1
+            self.power_timer -= dt * 60
             if self.power_timer <= 0:
                 self.power_mode = False
                 for g in self.ghosts:
                     if not g.eaten and not g.in_house:
                         g.frightened = False
-                        g.speed = 2
+                        g.speed = 1.5
 
-    # -- drawing ------------------------------------------------------------
+        self.particles.update(dt)
+        self.check_win()
 
-    def center_x(self, text: str) -> int:
-        return max(0, (self.width - len(text)) // 2)
+    # -- draw ---------------------------------------------------------------
 
-    def center_y(self, h: int) -> int:
-        return max(0, (self.height - h) // 2)
+    def draw_maze(self, offset_x: int, offset_y: int):
+        for y, row in enumerate(self.maze):
+            for x, cell in enumerate(row):
+                px = x * TILE + offset_x
+                py = y * TILE + offset_y
+                if cell == WALL:
+                    pygame.draw.rect(self.screen, C_BLUE,
+                                     (px, py, TILE, TILE), border_radius=4)
+                    pygame.draw.rect(self.screen, C_DARK_BLUE,
+                                     (px, py, TILE, TILE), width=2, border_radius=4)
+                elif cell == DOT:
+                    pygame.draw.circle(self.screen, C_YELLOW,
+                                       (px + TILE // 2, py + TILE // 2), 3)
+                elif cell == POWER:
+                    r = 6 + int(3 * math.sin(pygame.time.get_ticks() * 0.01))
+                    pygame.draw.circle(self.screen, C_CYAN,
+                                       (px + TILE // 2, py + TILE // 2), r)
+                    pygame.draw.circle(self.screen, C_WHITE,
+                                       (px + TILE // 2, py + TILE // 2), 2)
+                elif cell == GHOST_DOOR:
+                    pygame.draw.line(self.screen, C_WHITE, (px, py + TILE // 2),
+                                     (px + TILE, py + TILE // 2), 2)
 
-    def draw_border_box(self) -> None:
-        # Draw a nice border around play area
-        top = self.center_y(MAZE_H + 4) - 1
-        left = self.center_x(MAZE_W) - 1
-        # Just use the maze offset directly
-        pass
+    def draw_ui(self):
+        # top bar
+        pygame.draw.rect(self.screen, C_BLACK, (0, 0, WIDTH, 40))
+        score_s = self.font.render(f"SCORE: {self.score:06d}", True, C_WHITE)
+        self.screen.blit(score_s, (10, 8))
+        hi_s = self.font.render(f"HI: {self.highscore:06d}", True, C_YELLOW)
+        self.screen.blit(hi_s, (WIDTH // 2 - hi_s.get_width() // 2, 8))
+        lvl_s = self.font.render(f"LEVEL: {self.level}", True, C_CLAUDE_SPIRAL)
+        self.screen.blit(lvl_s, (WIDTH - lvl_s.get_width() - 10, 8))
 
-    def maze_offset(self) -> Tuple[int, int]:
-        oy = self.center_y(MAZE_H + 4)
-        ox = self.center_x(MAZE_W)
-        return oy, ox
+        # lives row
+        ly = 42
+        life_s = self.font.render("LIVES:", True, C_WHITE)
+        self.screen.blit(life_s, (10, ly))
+        for i in range(self.lives):
+            draw_claude_icon(self.screen, (70 + i * 30, ly + 16), 20,
+                             pygame.time.get_ticks() * 0.002, False)
 
-    def draw(self) -> None:
-        self.stdscr.erase()
-        oy, ox = self.maze_offset()
+        # tokens progress
+        prog_s = self.font_small.render(
+            f"Tokens: {self.dots_eaten}/{self.dots_total}", True, C_GRAY)
+        self.screen.blit(prog_s, (WIDTH - prog_s.get_width() - 10, ly + 2))
 
-        if self.game_state == "TITLE":
-            self.draw_title_screen()
-        elif self.game_state == "GAMEOVER":
-            self.draw_game_over()
-            return
-        elif self.game_state == "WIN":
-            self.draw_win_screen()
-            return
-        elif self.game_state == "LEVELUP":
-            self.draw_level_up()
-            return
+        # power mode indicator
+        if self.power_mode:
+            pws = self.font.render("POWER MODE!", True, C_RED)
+            self.screen.blit(pws, (10, 66))
+            # timer bar
+            bar_w = int(200 * max(0, self.power_timer) / (7 * 60))
+            pygame.draw.rect(self.screen, C_RED, (110, 70, bar_w, 8))
 
-        # UI header
-        self.draw_ui(oy, ox)
-
-        # Maze
-        for y in range(MAZE_H):
-            dy = oy + y
-            if dy >= self.height:
-                break
-            for x in range(MAZE_W):
-                dx = ox + x
-                if dx >= self.width:
-                    break
-                tile = self.maze[y][x]
-                if tile == WALL:
-                    self.stdscr.addstr(dy, dx, tile, curses.color_pair(C_WALL) | curses.A_BOLD)
-                elif tile == TOKEN:
-                    self.stdscr.addstr(dy, dx, tile, curses.color_pair(C_TOKEN))
-                elif tile == POWER_TOKEN:
-                    attr = curses.color_pair(C_POWER)
-                    if int(time.time() * 4) % 2 == 0:
-                        attr |= curses.A_BOLD
-                    self.stdscr.addstr(dy, dx, tile, attr)
-
-        # Ghosts
-        for g in self.ghosts:
-            dy = oy + g.pos.y
-            dx = ox + g.pos.x
-            if 0 <= dy < self.height and 0 <= dx < self.width:
-                if g.eaten:
-                    ch = "👁"
-                    attr = curses.color_pair(C_EYES)
-                elif self.power_mode and g.frightened:
-                    ch = "😱"
-                    attr = curses.color_pair(C_FRIGHTENED) | curses.A_BOLD
-                    if int(time.time() * 5) % 2 == 0:
-                        ch = "💀"
-                else:
-                    ch = "👻"
-                    attr = curses.color_pair(g.color_pair)
-                self.stdscr.addstr(dy, dx, ch, attr)
-
-        # Claude
-        dy = oy + self.claude_pos.y
-        dx = ox + self.claude_pos.x
-        if 0 <= dy < self.height and 0 <= dx < self.width:
-            ch = CLAUDE_FRAMES[self.claude_anim_frame]
-            attr = curses.color_pair(C_CLAUDE) | curses.A_BOLD
-            self.stdscr.addstr(dy, dx, ch, attr)
-
-        # Messages
+    def draw_message(self):
         if self.message and self.message_timer > 0:
-            my = oy + MAZE_H + 2
-            mx = ox + max(0, (MAZE_W - len(self.message)) // 2)
-            attr = curses.color_pair(C_UI) | curses.A_BOLD
-            if self.power_mode:
-                attr = curses.color_pair(C_POWERMSG) | curses.A_BOLD | curses.A_BLINK
-            self.stdscr.addstr(my, mx, self.message, attr)
-            self.message_timer -= 1
-            if self.message_timer <= 0:
-                self.message = ""
+            ms = self.font_big.render(self.message, True, C_YELLOW)
+            r = ms.get_rect(center=(WIDTH // 2, HEIGHT // 2 + 80))
+            self.screen.blit(ms, r)
 
-        # Power mode hint
-        if self.power_mode and self.game_state == "PLAYING":
-            my = oy + MAZE_H + 3
-            mx = ox + max(0, (MAZE_W - 26) // 2)
-            self.stdscr.addstr(my, mx, "POWER MODE - EAT GHOSTS!",
-                               curses.color_pair(C_POWERMSG) | curses.A_BOLD | curses.A_BLINK)
+    def draw_title(self):
+        self.screen.fill(C_BLACK)
+        # big title
+        title = self.font_big.render(TITLE, True, C_CLAUDE_SPIRAL)
+        self.screen.blit(title, title.get_rect(center=(WIDTH // 2, 120)))
 
-        # Controls hint
-        cy = oy + MAZE_H + 5
-        if cy < self.height:
-            self.stdscr.addstr(cy, ox, "WASD/Arrows move  |  P pause  |  Q quit",
-                               curses.color_pair(C_UI))
+        # Claude icon big
+        draw_claude_icon(self.screen, (WIDTH // 2, 210), 100,
+                         pygame.time.get_ticks() * 0.002, True)
 
-        self.stdscr.refresh()
-
-    def draw_ui(self, oy: int, ox: int) -> None:
-        uy = oy - 2
-        if uy < 0:
-            uy = 0
-        # Score line
-        line1 = f"  SCORE: {self.score:06d}    HIGH: {self.highscore:06d}    LEVEL: {self.level}"
-        line2 = f"  LIVES: {'♥' * self.lives}    TOKENS: {self.tokens_eaten}/{self.tokens_total}"
-        try:
-            self.stdscr.addstr(uy, ox, line1, curses.color_pair(C_UI) | curses.A_BOLD)
-            self.stdscr.addstr(uy + 1, ox, line2, curses.color_pair(C_UI))
-        except curses.error:
-            pass
-
-    # -- screens ------------------------------------------------------------
-
-    def draw_title_screen(self) -> None:
-        self.stdscr.erase()
-        # ASCII art title
-        title_lines = [
-            "███████╗██╗   ██╗███╗   ██╗████████╗███████╗██████╗  ",
-            "██╔════╝██║   ██║████╗  ██║╚══██╔══╝██╔════╝██╔══██╗ ",
-            "███████╗██║   ██║██╔██╗ ██║   ██║   █████╗  ██████╔╝ ",
-            "╚════██║██║   ██║██║╚██╗██║   ██║   ██╔══╝  ██╔══██╗ ",
-            "███████║╚██████╔╝██║ ╚████║   ██║   ███████╗██║  ╚██╗",
-            "╚══════╝ ╚═════╝ ╚═╝  ╚═══╝   ╚═╝   ╚══════╝╚═╝   ╚═╝",
-        ]
-        ty = self.center_y(len(title_lines) + 10)
-        tx = max(0, (self.width - 55) // 2)
-        for i, line in enumerate(title_lines):
-            try:
-                self.stdscr.addstr(ty + i, tx, line, curses.color_pair(C_CLAUDE) | curses.A_BOLD)
-            except curses.error:
-                pass
-
-        # Claude icon
-        for i, line in enumerate(CLAUDE_ASCII):
-            try:
-                self.stdscr.addstr(ty + len(title_lines) + 2, tx + 8, line,
-                                   curses.color_pair(C_CLAUDE) | curses.A_BOLD)
-            except curses.error:
-                pass
-
-        # Menu
+        # menu
         menu = [
-            "  SPACE / ENTER  - START GAME",
-            "  P              - PAUSE (in-game)",
-            "  Q              - QUIT",
-            "",
-            f"  HIGH SCORE: {self.highscore:06d}",
+            "SPACE / ENTER  - START",
+            "H              - HIGH SCORES",
+            "S              - SETTINGS",
+            "Q              - QUIT",
         ]
-        my = ty + len(title_lines) + 8
         for i, m in enumerate(menu):
-            try:
-                self.stdscr.addstr(my + i, tx + 2, m, curses.color_pair(C_UI))
-            except curses.error:
-                pass
+            s = self.font.render(m, True, C_WHITE)
+            self.screen.blit(s, s.get_rect(center=(WIDTH // 2, 340 + i * 30)))
 
-        # Footer
-        try:
-            self.stdscr.addstr(self.height - 2, 2,
-                               "Claude-Pacman v1.0  |  Terminal Pac-Man with Claude Code icon & tokens",
-                               curses.color_pair(C_UI))
-        except curses.error:
-            pass
-        self.stdscr.refresh()
+        hi = self.font.render(f"HIGH SCORE: {self.highscore:06d}", True, C_YELLOW)
+        self.screen.blit(hi, hi.get_rect(center=(WIDTH // 2, 470)))
 
-    def draw_game_over(self) -> None:
-        self.stdscr.erase()
-        oy, ox = self.maze_offset()
+        sub = self.font_small.render("Claude Code icon • Tokens • Ghosts • Power Mode", True, C_GRAY)
+        self.screen.blit(sub, sub.get_rect(center=(WIDTH // 2, 560)))
+
+    def draw_pause(self):
+        self.draw_ui_overlay()
+        p = self.font_big.render("PAUSED", True, C_WHITE)
+        self.screen.blit(p, p.get_rect(center=(WIDTH // 2, HEIGHT // 2 - 20)))
+        h = self.font.render("P - resume   Q - menu", True, C_GRAY)
+        self.screen.blit(h, h.get_rect(center=(WIDTH // 2, HEIGHT // 2 + 40)))
+
+    def draw_ui_overlay(self):
+        # semi-transparent overlay
+        ov = pygame.Surface((WIDTH, HEIGHT))
+        ov.set_alpha(120)
+        ov.fill(C_BLACK)
+        self.screen.blit(ov, (0, 0))
+
+    def draw_game_over(self):
+        self.draw_ui_overlay()
         lines = [
-            "  G A M E   O V E R",
-            "",
-            f"  Final Score: {self.score:06d}",
-            f"  High Score : {self.highscore:06d}",
-            "",
-            "  SPACE / ENTER  - MAIN MENU",
-            "  Q              - QUIT",
+            ("GAME OVER", C_RED, 48),
+            (f"Score: {self.score:06d}", C_WHITE, 28),
+            (f"High Score: {self.highscore:06d}", C_YELLOW, 24),
+            ("SPACE / ENTER - MENU", C_WHITE, 20),
+            ("Q - QUIT", C_GRAY, 18),
         ]
-        ty = oy + max(0, (MAZE_H - len(lines)) // 2)
-        tx = ox + max(0, (MAZE_W - 26) // 2)
-        for i, line in enumerate(lines):
-            try:
-                attr = curses.color_pair(C_POWERMSG) | curses.A_BOLD if i == 0 else curses.color_pair(C_UI)
-                self.stdscr.addstr(ty + i, tx, line, attr)
-            except curses.error:
-                pass
-        self.stdscr.refresh()
+        cy = HEIGHT // 2 - 80
+        for text, col, size in lines:
+            f = pygame.font.SysFont("monospace", size, bold=True)
+            s = f.render(text, True, col)
+            self.screen.blit(s, s.get_rect(center=(WIDTH // 2, cy)))
+            cy += size + 12
 
-    def draw_win_screen(self) -> None:
-        self.stdscr.erase()
-        oy, ox = self.maze_offset()
+    def draw_win(self):
+        self.draw_ui_overlay()
         lines = [
-            "  Y O U   W I N !",
-            "",
-            f"  Score: {self.score:06d}",
-            f"  High Score: {self.highscore:06d}",
-            "",
-            "  SPACE / ENTER  - NEXT LEVEL",
-            "  Q              - QUIT",
+            ("YOU WIN!", C_CLAUDE_SPIRAL, 48),
+            (f"Score: {self.score:06d}", C_WHITE, 28),
+            (f"High Score: {self.highscore:06d}", C_YELLOW, 24),
+            ("SPACE / ENTER - NEXT LEVEL", C_WHITE, 20),
+            ("Q - QUIT", C_GRAY, 18),
         ]
-        ty = oy + max(0, (MAZE_H - len(lines)) // 2)
-        tx = ox + max(0, (MAZE_W - 26) // 2)
-        for i, line in enumerate(lines):
-            try:
-                attr = curses.color_pair(C_CLAUDE) | curses.A_BOLD if i == 0 else curses.color_pair(C_UI)
-                self.stdscr.addstr(ty + i, tx, line, attr)
-            except curses.error:
-                pass
-        self.stdscr.refresh()
+        cy = HEIGHT // 2 - 80
+        for text, col, size in lines:
+            f = pygame.font.SysFont("monospace", size, bold=True)
+            s = f.render(text, True, col)
+            self.screen.blit(s, s.get_rect(center=(WIDTH // 2, cy)))
+            cy += size + 12
 
-    def draw_level_up(self) -> None:
-        self.stdscr.erase()
-        oy, ox = self.maze_offset()
-        lines = [
-            f"  L E V E L   {self.level}",
-            "",
-            "  GET READY...",
-            "",
-            "  SPACE / ENTER  - CONTINUE",
+    def draw_level_up(self):
+        self.draw_ui_overlay()
+        l = self.font_big.render(f"LEVEL {self.level}", True, C_CLAUDE_SPIRAL)
+        self.screen.blit(l, l.get_rect(center=(WIDTH // 2, HEIGHT // 2 - 20)))
+        h = self.font.render("SPACE / ENTER - CONTINUE", True, C_WHITE)
+        self.screen.blit(h, h.get_rect(center=(WIDTH // 2, HEIGHT // 2 + 30)))
+
+    def draw_highscores(self):
+        self.screen.fill(C_BLACK)
+        t = self.font_big.render("HIGH SCORES", True, C_CLAUDE_SPIRAL)
+        self.screen.blit(t, t.get_rect(center=(WIDTH // 2, 100)))
+        rows = [
+            ("Best Score", f"{self.stats.best_score:06d}"),
+            ("Total Score", f"{self.stats.total_score:06d}"),
+            ("Games Played", str(self.stats.games_played)),
+            ("Dots Eaten", str(self.stats.dots_eaten)),
+            ("Ghosts Eaten", str(self.stats.ghosts_eaten)),
+            ("Power Tokens", str(self.stats.power_tokens)),
+            ("Levels Reached", str(self.stats.levels_reached)),
         ]
-        ty = oy + max(0, (MAZE_H - len(lines)) // 2)
-        tx = ox + max(0, (MAZE_W - 22) // 2)
-        for i, line in enumerate(lines):
-            try:
-                attr = curses.color_pair(C_CLAUDE) | curses.A_BOLD if i == 0 else curses.color_pair(C_UI)
-                self.stdscr.addstr(ty + i, tx, line, attr)
-            except curses.error:
-                pass
-        self.stdscr.refresh()
+        cy = 180
+        for label, val in rows:
+            ls = self.font.render(label, True, C_GRAY)
+            vs = self.font.render(val, True, C_WHITE)
+            self.screen.blit(ls, (WIDTH // 2 - 180, cy))
+            self.screen.blit(vs, (WIDTH // 2 + 40, cy))
+            cy += 35
+        h = self.font_small.render("SPACE/ESC - BACK", True, C_GRAY)
+        self.screen.blit(h, h.get_rect(center=(WIDTH // 2, 520)))
+
+    def draw_settings(self):
+        self.screen.fill(C_BLACK)
+        t = self.font_big.render("SETTINGS", True, C_CLAUDE_SPIRAL)
+        self.screen.blit(t, t.get_rect(center=(WIDTH // 2, 100)))
+
+        diff = {"easy": "EASY", "normal": "NORMAL", "hard": "HARD"}[self.difficulty]
+        rows = [
+            ("DIFFICULTY", diff, "1 / 2 / 3"),
+            ("SOUND", "ON" if self.sound else "OFF", "M - toggle"),
+        ]
+        cy = 200
+        for label, val, hint in rows:
+            ls = self.font.render(label, True, C_GRAY)
+            vs = self.font.render(val, True, C_WHITE)
+            hs = self.font_small.render(hint, True, C_GRAY)
+            self.screen.blit(ls, (WIDTH // 2 - 220, cy))
+            self.screen.blit(vs, (WIDTH // 2 - 20, cy))
+            self.screen.blit(hs, (WIDTH // 2 + 120, cy))
+            cy += 45
+
+        h = self.font_small.render("ESC - BACK", True, C_GRAY)
+        self.screen.blit(h, h.get_rect(center=(WIDTH // 2, 520)))
+
+    def draw(self):
+        self.screen.fill(C_BLACK)
+
+        offset_x = 0
+        offset_y = 50  # play area below UI
+
+        if self.state == "TITLE":
+            self.draw_title()
+        elif self.state == "HIGHSCORES":
+            self.draw_highscores()
+        elif self.state == "SETTINGS":
+            self.draw_settings()
+        else:
+            self.draw_maze(offset_x, offset_y)
+            self.claude.draw(self.screen, offset_x, offset_y)
+            for g in self.ghosts:
+                g.draw(self.screen, offset_x, offset_y)
+            self.particles.draw(self.screen)
+            self.draw_ui()
+            self.draw_message()
+
+            if self.state == "PAUSED":
+                self.draw_pause()
+            elif self.state == "GAMEOVER":
+                self.draw_game_over()
+            elif self.state == "WIN":
+                self.draw_win()
+            elif self.state == "LEVELUP":
+                self.draw_level_up()
+
+        pygame.display.flip()
 
     # -- main loop ----------------------------------------------------------
 
-    def run(self) -> None:
-        last = time.time()
-        while True:
-            now = time.time()
-            dt = now - last
-            if dt >= FRAME_TIME:
-                last = now
-                try:
-                    key = self.stdscr.getch()
-                except curses.error:
-                    key = -1
-                if not self.handle_input(key):
-                    break
-                if self.game_state == "PLAYING":
-                    self.update_claude()
-                    self.update_ghosts()
-                    self.check_win()
-                self.draw()
-            else:
-                time.sleep(0.001)
+    def run(self):
+        running = True
+        while running:
+            dt = self.clock.tick(FPS) / 1000.0
+            for event in pygame.event.get():
+                if not self.handle_event(event):
+                    running = False
+            self.update(dt)
+            self.draw()
+        pygame.quit()
+        self.save_all()
 
 
-def main(stdscr):
-    game = Game(stdscr)
-    game.run()
-
-
-if __name__ == "__main__":
+def main():
     try:
-        curses.wrapper(main)
+        Game().run()
     except KeyboardInterrupt:
         pass
     except Exception as exc:
         print(f"Error: {exc}")
+        import traceback
+        traceback.print_exc()
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

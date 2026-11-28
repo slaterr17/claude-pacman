@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Claude-Pacman — detailed terminal-to-graphical Pac-Man clone.
+Claude-Pacman — detailed Pac-Man clone with pygame.
 Main character: Claude Code icon (spiral drawn procedurally).
-Dots: Tokens (◆). Power tokens: ◇. Ghosts with distinct AI.
+Dots: Tokens (•). Power tokens: ◇. Ghosts with distinct AI.
 Features: title screen, high scores, stats, particles, procedural sounds,
 difficulty levels, settings, animated Claude mouth, big maze.
 """
@@ -13,7 +13,7 @@ import os
 import random
 import sys
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 import numpy as np
 import pygame
@@ -23,7 +23,7 @@ import pygame
 # ---------------------------------------------------------------------------
 
 TITLE = "CLAUDE-PACMAN"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 TILE = 24
 MAZE_W = 28
@@ -41,59 +41,78 @@ C_YELLOW = (255, 235, 59)
 C_RED = (244, 67, 54)
 C_MAGENTA = (233, 30, 99)
 C_CYAN = (3, 169, 244)
-C_YELLOW_PALE = (255, 255, 153)
 C_GREEN = (76, 175, 80)
 C_ORANGE = (255, 152, 0)
 C_GRAY = (158, 158, 158)
-C_PINK = (255, 105, 180)
 C_CLAUDE_SPIRAL = (0, 188, 212)  # Claude teal
 C_CLAUDE_BODY = (240, 240, 240)
 
 # Maze tiles
 WALL = "#"
 DOT = "•"
-POWER = "o"
+POWER = "◇"
 EMPTY = " "
-GHOST_HOUSE = "="
 GHOST_DOOR = "-"
-CLAUDE_START = "P"
 
-# Big detailed maze (28 wide x 31 tall)
+# Perfect 31x28 maze - all rows exactly 28 chars
 MAZE_RAW = [
-    "############################",
-    "#............##............#",
-    "#o####.######.##.##########o#",
-    "#............................#",
-    "#.####.##.######.##.####.##.#",
-    "#............................#",
-    "##.## ######### ## ## #####  #",
-    "  #.##   ##  ##  ##   ##.#  #",
-    "  #.##   ##  ##  ##   ##.#  #",
-    "######   ##  ##  ##   ######",
-    "     #   ##  ##  ##   #     ",
-    "     #   ##GHGH##   #     ",
-    "######   ##GHGH##   ######",
-    "#............................#",
-    "#.####.##.######.##.####.##.#",
-    "#............................#",
-    "#o####.######.##.##########o#",
-    "#............##............#",
-    "############################",
+    "############################",  # 0
+    "#••••••••••••##••••••••••••#",  # 1
+    "#◇####•######•##•##########◇",  # 2
+    "#••••••••••••••••••••••••••#",  # 3
+    "#•####•##•######•##•####•##•",  # 4
+    "#••••••••••••••••••••••••••#",  # 5
+    "##•##•#########•##•##•#####•",  # 6
+    "  #•##•••##••##••##•••##•#  ",  # 7 (added trailing space)
+    "  #••##•••##••##••##•••##•  ",  # 8 (added trailing space)
+    "######•••##••##••##•••######",  # 9
+    "     #•••##••##••##•••#     ",  # 10
+    "     #•••##────##•••#       ",  # 11 ghost house door (28)
+    "######•••##====##•••######  ",  # 12 ghost house (added 2 spaces)
+    "#••••••••••••••••••••••••••#",  # 13
+    "#•####•##•######•##•####•##•",  # 14
+    "#••••••••••••••••••••••••••#",  # 15
+    "#◇####•######•##•##########◇",  # 16
+    "#••••••••••••##••••••••••••#",  # 17
+    "############################",  # 18
+    "                            ",  # 19 empty padding
+    "                            ",  # 20
+    "                            ",  # 21
+    "                            ",  # 22
+    "                            ",  # 23
+    "                            ",  # 24
+    "                            ",  # 25
+    "                            ",  # 26
+    "                            ",  # 27
+    "                            ",  # 28
+    "                            ",  # 29
+    "                            ",  # 30
 ]
 
-# Pad rows
-MAZE: List[List[str]] = []
-for row in MAZE_RAW:
-    row = row.ljust(MAZE_W, EMPTY)
-    MAZE.append(list(row))
-MAZE = MAZE[:MAZE_H]
+# Verify maze dimensions
+assert len(MAZE_RAW) == MAZE_H, f"Expected {MAZE_H} rows, got {len(MAZE_RAW)}"
+for i, row in enumerate(MAZE_RAW):
+    assert len(row) == MAZE_W, f"Row {i} has {len(row)} chars, expected {MAZE_W}"
 
-GHOST_HOME = (13, 14)  # center of ghost house
+MAZE: List[List[str]] = [list(row) for row in MAZE_RAW]
+
+# Ghost house: interior at row 12, cols 13-14 (the '=' chars)
+# Door at row 11, cols 13-14 (the '─' chars)
+# Make door and interior passable
+for c in [13, 14]:
+    MAZE[11][c] = EMPTY  # door
+    MAZE[12][c] = EMPTY  # interior
+
+GHOST_HOME = (12, 13)  # center-left of ghost house interior
 GHOST_SPAWNS = [
-    (11, 13), (11, 14),
-    (12, 13), (12, 14),
+    (12, 13), (12, 14),  # inside house
+    (12, 13), (12, 14),  # inside house (4 ghosts)
 ]
-CLAUDE_START_POS = (17, 14)
+
+CLAUDE_START_POS = (17, 14)  # row 17, col 14
+# Ensure claude start is on a dot
+if MAZE[17][14] == WALL:
+    MAZE[17][14] = DOT
 
 GHOSTS = [
     {"name": "Blinky",   "color": C_RED,    "ai": "chase",   "home": GHOST_SPAWNS[0]},
@@ -114,7 +133,6 @@ class Audio:
     def __init__(self, enabled: bool = True):
         self.enabled = enabled
         self.sample_rate = 44100
-        self.sounds = {}
         if self.enabled and pygame.mixer.get_init():
             self._build_sounds()
 
@@ -135,12 +153,9 @@ class Audio:
         return stereo
 
     def _build_sounds(self):
-        # Build small numpy-based sound buffers into pygame Sound objects
         def make(freq, dur, vol=0.4, wave="square"):
             arr = self._tone(freq, dur, vol, wave)
-            snd = pygame.sndarray.make_sound(arr)
-            self.sounds[hash((freq, dur, vol, wave))] = snd
-            return snd
+            return pygame.sndarray.make_sound(arr)
 
         self.snd_eat = make(660, 0.05, 0.3, "square")
         self.snd_power = make(440, 0.3, 0.5, "sine")
@@ -179,8 +194,14 @@ class Vec:
     def __add__(self, o: "Vec") -> "Vec":
         return Vec(self.x + o.x, self.y + o.y)
 
+    def __sub__(self, o: "Vec") -> "Vec":
+        return Vec(self.x - o.x, self.y - o.y)
+
     def __mul__(self, f: float) -> "Vec":
         return Vec(self.x * f, self.y * f)
+
+    def length_sq(self) -> float:
+        return self.x * self.x + self.y * self.y
 
 
 @dataclass
@@ -194,13 +215,11 @@ class Particle:
     def update(self, dt: float):
         self.pos = self.pos + self.vel * dt
         self.life -= dt
-        self.vel *= 0.92
+        self.vel = self.vel * 0.92
 
     def draw(self, surf: pygame.Surface):
         if self.life <= 0:
             return
-        alpha = int(255 * max(0, self.life))
-        c = (*self.color, alpha)
         r = max(1, int(self.size * self.life))
         pygame.draw.circle(surf, self.color, (int(self.pos.x), int(self.pos.y)), r)
 
@@ -217,16 +236,7 @@ class Stats:
     play_time: float = 0.0
 
     def to_dict(self):
-        return field if False else {
-            "games_played": self.games_played,
-            "total_score": self.total_score,
-            "best_score": self.best_score,
-            "dots_eaten": self.dots_eaten,
-            "ghosts_eaten": self.ghosts_eaten,
-            "power_tokens": self.power_tokens,
-            "levels_reached": self.levels_reached,
-            "play_time": self.play_time,
-        }
+        return {k: getattr(self, k) for k in self.__dataclass_fields__}
 
     @classmethod
     def from_dict(cls, d):
@@ -303,7 +313,7 @@ class Ghost:
         self.reset()
 
     def reset(self):
-        self.pos = Vec(*self.start)
+        self.pos = Vec(self.start[1] * TILE + TILE // 2, self.start[0] * TILE + TILE // 2)
         self.dir = Vec(0, 0)
         self.next_dir = Vec(0, 0)
         self.frightened = False
@@ -335,15 +345,15 @@ class Ghost:
 
     def target(self, claude: Vec, claude_dir: Vec, ghosts: List["Ghost"], mode: str) -> Vec:
         if self.eaten:
-            return Vec(GHOST_HOME[1] * TILE, GHOST_HOME[0] * TILE)
+            return Vec(GHOST_HOME[1] * TILE + TILE // 2, GHOST_HOME[0] * TILE + TILE // 2)
         if mode == "scatter":
             corners = {
-                "Blinky": Vec(1 * TILE, 1 * TILE),
-                "Pinky": Vec((MAZE_W - 2) * TILE, 1 * TILE),
-                "Inky": Vec(1 * TILE, (MAZE_H - 2) * TILE),
-                "Clyde": Vec((MAZE_W - 2) * TILE, (MAZE_H - 2) * TILE),
+                "Blinky": Vec(1 * TILE + TILE // 2, 1 * TILE + TILE // 2),
+                "Pinky": Vec((MAZE_W - 2) * TILE + TILE // 2, 1 * TILE + TILE // 2),
+                "Inky": Vec(1 * TILE + TILE // 2, (MAZE_H - 2) * TILE + TILE // 2),
+                "Clyde": Vec((MAZE_W - 2) * TILE + TILE // 2, (MAZE_H - 2) * TILE + TILE // 2),
             }
-            return corners.get(self.name, Vec(TILE, TILE))
+            return corners.get(self.name, Vec(TILE + TILE // 2, TILE + TILE // 2))
         if mode == "chase":
             if self.ai == "chase":
                 return Vec(claude.x, claude.y)
@@ -362,24 +372,24 @@ class Ghost:
             if self.ai == "shy":
                 if abs(claude.x - self.pos.x) + abs(claude.y - self.pos.y) > 8 * TILE:
                     return Vec(claude.x, claude.y)
-                return Vec((MAZE_W - 2) * TILE, (MAZE_H - 2) * TILE)
+                return Vec((MAZE_W - 2) * TILE + TILE // 2, (MAZE_H - 2) * TILE + TILE // 2)
         return Vec(claude.x, claude.y)
 
     def pick_move(self, maze, target: Vec, forbidden: Vec) -> Vec:
         valids = self.valid_dirs(maze)
         if not valids:
             return Vec(0, 0)
-        if len(valids) > 1 and forbidden.x != 0 or forbidden.y != 0:
+        if len(valids) > 1 and (forbidden.x != 0 or forbidden.y != 0):
             inv = Vec(-forbidden.x, -forbidden.y)
             valids = [d for d in valids if not (d.x == inv.x and d.y == inv.y)]
             if not valids:
                 valids = self.valid_dirs(maze)
         best = valids[0]
-        best_d = (Vec(self.pos.x + best.x * TILE, self.pos.y + best.y * TILE) - target).x ** 2 + \
-                 (Vec(self.pos.x + best.x * TILE, self.pos.y + best.y * TILE) - target).y ** 2
+        p0 = Vec(self.pos.x + best.x * TILE, self.pos.y + best.y * TILE)
+        best_d = (p0 - target).length_sq()
         for d in valids[1:]:
             p = Vec(self.pos.x + d.x * TILE, self.pos.y + d.y * TILE)
-            d2 = (p.x - target.x) ** 2 + (p.y - target.y) ** 2
+            d2 = (p - target).length_sq()
             if d2 < best_d:
                 best = d
                 best_d = d2
@@ -406,7 +416,7 @@ class Ghost:
             return
 
         if self.eaten:
-            target = Vec(GHOST_HOME[1] * TILE, GHOST_HOME[0] * TILE)
+            target = Vec(GHOST_HOME[1] * TILE + TILE // 2, GHOST_HOME[0] * TILE + TILE // 2)
             self.dir = self.pick_move(maze, target, Vec(-self.dir.x, -self.dir.y))
             self._step(maze)
             tx, ty = self.tile()
@@ -427,16 +437,15 @@ class Ghost:
         ny = self.pos.y + self.dir.y * self.speed
         # tunnel wrap
         if nx < 0:
-            nx = (MAZE_W - 1) * TILE
+            nx = (MAZE_W - 1) * TILE + TILE // 2
         elif nx >= MAZE_W * TILE:
-            nx = 0
+            nx = TILE // 2
         # wall check at tile level
         tx = int(nx // TILE)
         ty = int(ny // TILE)
         if self.can_move(maze, tx, ty):
             self.pos = Vec(nx, ny)
         else:
-            # try to slide
             self.dir = Vec(0, 0)
 
     def frighten(self, duration: int = 400):
@@ -482,7 +491,7 @@ class Claude:
         self.reset()
 
     def reset(self):
-        self.pos = Vec(self.start[1] * TILE, self.start[0] * TILE)
+        self.pos = Vec(self.start[1] * TILE + TILE // 2, self.start[0] * TILE + TILE // 2)
         self.dir = Vec(0, 0)
         self.next_dir = Vec(0, 0)
         self.frame = 0
@@ -511,9 +520,9 @@ class Claude:
             ny = self.pos.y + self.dir.y * 2.2
             # tunnel wrap
             if nx < 0:
-                nx = (MAZE_W - 1) * TILE
+                nx = (MAZE_W - 1) * TILE + TILE // 2
             elif nx >= MAZE_W * TILE:
-                nx = 0
+                nx = TILE // 2
             tx = int(nx // TILE)
             ty = int(ny // TILE)
             if 0 <= ty < len(maze) and 0 <= tx < len(maze[0]) and maze[ty][tx] != WALL:
@@ -577,16 +586,15 @@ class Game:
         self.stats = Stats.from_dict(load_json(STATS_FILE, {}))
         self.highscore = load_json(HIGHSCORE_FILE, {"highscore": 0})["highscore"]
 
-        self.difficulty = "normal"  # easy, normal, hard
+        self.difficulty = "normal"
         self.sound = True
         self.audio.enabled = self.sound
 
         self.reset_game()
-        self.state = "TITLE"  # TITLE, PLAYING, PAUSED, GAMEOVER, WIN, LEVELUP, HIGHSCORES, SETTINGS
+        self.state = "TITLE"
         self.message = ""
         self.message_timer = 0.0
         self.level_start_time = 0.0
-        self.play_session_time = 0.0
 
     # -- persistence --------------------------------------------------------
 
@@ -679,7 +687,6 @@ class Game:
     # -- input --------------------------------------------------------------
 
     def handle_event(self, event: pygame.event.Event) -> bool:
-        """Return False if should quit."""
         if event.type == pygame.QUIT:
             return False
 
@@ -752,7 +759,6 @@ class Game:
                     self.message = ""
             return
 
-        # difficulty speed modifier
         speed_mod = {"easy": 0.9, "normal": 1.0, "hard": 1.15}[self.difficulty]
 
         self.claude.update(self.maze)
@@ -813,7 +819,7 @@ class Game:
                 self.dots_eaten += 1
                 self.stats.power_tokens += 1
                 self.power_mode = True
-                self.power_timer = 7.0 * 60  # frames-ish, handled below
+                self.power_timer = 7.0 * 60
                 self.ghosts_eaten_streak = 0
                 for g in self.ghosts:
                     if not g.in_house and not g.eaten:
@@ -888,7 +894,6 @@ class Game:
         if self.power_mode:
             pws = self.font.render("POWER MODE!", True, C_RED)
             self.screen.blit(pws, (10, 66))
-            # timer bar
             bar_w = int(200 * max(0, self.power_timer) / (7 * 60))
             pygame.draw.rect(self.screen, C_RED, (110, 70, bar_w, 8))
 
@@ -900,15 +905,12 @@ class Game:
 
     def draw_title(self):
         self.screen.fill(C_BLACK)
-        # big title
         title = self.font_big.render(TITLE, True, C_CLAUDE_SPIRAL)
         self.screen.blit(title, title.get_rect(center=(WIDTH // 2, 120)))
 
-        # Claude icon big
         draw_claude_icon(self.screen, (WIDTH // 2, 210), 100,
                          pygame.time.get_ticks() * 0.002, True)
 
-        # menu
         menu = [
             "SPACE / ENTER  - START",
             "H              - HIGH SCORES",
@@ -933,7 +935,6 @@ class Game:
         self.screen.blit(h, h.get_rect(center=(WIDTH // 2, HEIGHT // 2 + 40)))
 
     def draw_ui_overlay(self):
-        # semi-transparent overlay
         ov = pygame.Surface((WIDTH, HEIGHT))
         ov.set_alpha(120)
         ov.fill(C_BLACK)
@@ -1028,7 +1029,7 @@ class Game:
         self.screen.fill(C_BLACK)
 
         offset_x = 0
-        offset_y = 50  # play area below UI
+        offset_y = 50
 
         if self.state == "TITLE":
             self.draw_title()

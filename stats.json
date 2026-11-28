@@ -1,0 +1,10 @@
+{
+  "games_played": 0,
+  "total_score": 0,
+  "best_score": 0,
+  "dots_eaten": 0,
+  "ghosts_eaten": 0,
+  "power_tokens": 0,
+  "levels_reached": 1,
+  "play_time": 0.0
+}
